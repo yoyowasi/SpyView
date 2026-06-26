@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-exe/
+*.log
+window-state.json
+.DS_Store
+Thumbs.db

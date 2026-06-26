@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SpyView Browser</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/src/renderer/renderer.css">
+</head>
+<body>
+  <div class="browser-container">
+    <!-- 상단 탭바 + 컨트롤러가 모두 통합된 툴바 컴포넌트 -->
+    <browser-toolbar></browser-toolbar>
+
+    <!-- 동적 웹뷰들이 생성되어 위치할 뷰포트 컨테이너 -->
+    <div class="web-viewport-container" id="viewport-container"></div>
+  </div>
+
+  <!-- 투명도 조절 시 화면 중앙 하단에 띄워줄 플로팅 OSD 알림 -->
+  <div id="opacity-osd" class="opacity-osd">투명도: 50%</div>
+
+  <script type="module" src="/src/renderer/renderer.ts"></script>
+</body>
+</html>
