@@ -12,7 +12,7 @@ export default defineConfig({
         main: resolve(__dirname, 'src/main.ts'),
         preload: resolve(__dirname, 'src/preload.ts')
       },
-      external: ['electron', 'path', 'fs'],
+      external: ['electron', 'path', 'fs', 'url'],
       output: {
         entryFileNames: (chunkInfo) => {
           if (chunkInfo.name === 'main' || chunkInfo.name === 'preload') {

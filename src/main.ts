@@ -1,6 +1,7 @@
-import { app, BrowserWindow, ipcMain, globalShortcut, screen, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, ipcMain, globalShortcut, session } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
+import { pathToFileURL } from 'url';
 import { activateAdBlocker } from './adblock';
 
 // 앱 로케일 및 웹 요청 언어 헤더를 한국어로 강제 설정
@@ -21,11 +22,19 @@ let savedOpacity: number = 0.5; // 기본 설정 불투명도 (50%)
 let isUnderThreshold: boolean = false;
 let isTempHidden: boolean = false;
 let preHideOpacity: number = 0.5;
+let lastMouseNavTime: number = 0;
+let defaultUserAgent: string = '';
 const THRESHOLD_WIDTH = 600;
+const MOBILE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1';
 
-// 실시간 탭 상태 기록용 전역 변수 (기본값 설정)
+// 실시간 탭 및 창 기본 크기 상태 기록용 전역 변수
 let savedTabs: string[] = ['https://www.google.com?hl=ko'];
 let activeTabIndex: number = 0;
+let lastNormalBounds: { x?: number; y?: number; width: number; height: number } = {
+  width: 800,
+  height: 600
+};
 
 // 창 위치 및 크기 저장을 위한 설정 파일 경로
 const stateFilePath = path.join(app.getPath('userData'), 'window-state.json');
@@ -37,24 +46,26 @@ function loadWindowState() {
       const data = fs.readFileSync(stateFilePath, 'utf8');
       const state = JSON.parse(data);
       console.log('Loaded window state:', state);
-      
-      // 저장된 탭 데이터 복원 (http/https 주소만 허용)
-      if (Array.isArray(state.urls)) {
-        const urls = state.urls.filter(isAllowedTabUrl);
-        if (urls.length > 0) savedTabs = urls;
+
+      if (typeof state.width === 'number' && typeof state.height === 'number') {
+        lastNormalBounds = {
+          x: typeof state.x === 'number' ? state.x : undefined,
+          y: typeof state.y === 'number' ? state.y : undefined,
+          width: state.width,
+          height: state.height
+        };
+      }
+
+      // 저장된 탭 데이터 복원
+      if (state.urls && Array.isArray(state.urls) && state.urls.length > 0) {
+        savedTabs = state.urls;
       }
       if (typeof state.activeTabIndex === 'number') {
         activeTabIndex = state.activeTabIndex;
       }
       // 저장된 투명도 복원
       if (typeof state.opacity === 'number') {
-        savedOpacity = clampOpacity(state.opacity);
-      }
-
-      // 모니터 구성이 바뀌어 저장 위치가 화면 밖이면 위치는 버리고 크기만 쓴다
-      if (typeof state.x === 'number' && typeof state.y === 'number' && !isOnSomeDisplay(state)) {
-        delete state.x;
-        delete state.y;
+        savedOpacity = Math.min(1.0, Math.max(0.1, state.opacity));
       }
 
       return state;
@@ -65,21 +76,21 @@ function loadWindowState() {
   return null;
 }
 
-// 창 상태 저장 함수
+// 창 상태 저장 함수 (최대화/최소화 상태에서도 탭·투명도는 유지하고 이전 일반 창 크기를 보존)
 function saveWindowState() {
   if (!mainWindow) return;
   try {
-    // 최소화·최대화 상태에서도 탭·투명도는 저장해야 하므로, 크기는 일반 상태 기준으로 기록
-    const bounds = (mainWindow.isMinimized() || mainWindow.isMaximized())
-      ? mainWindow.getNormalBounds()
-      : mainWindow.getBounds();
+    if (!mainWindow.isMinimized() && !mainWindow.isMaximized()) {
+      lastNormalBounds = mainWindow.getBounds();
+    }
+
     const state = {
-      ...bounds,
+      ...lastNormalBounds,
       urls: savedTabs,
       activeTabIndex: activeTabIndex,
       opacity: savedOpacity
     };
-    
+
     fs.writeFileSync(stateFilePath, JSON.stringify(state), 'utf8');
     console.log('Saved window state and tabs:', state);
   } catch (err) {
@@ -87,32 +98,7 @@ function saveWindowState() {
   }
 }
 
-function clampOpacity(value: number): number {
-  return Math.min(1.0, Math.max(0.1, parseFloat(value.toFixed(2))));
-}
-
-function isAllowedTabUrl(url: unknown): url is string {
-  return typeof url === 'string' && /^https?:\/\//i.test(url);
-}
-
-// 창의 제목줄 일부라도 어느 모니터의 작업 영역 안에 있는지 확인
-function isOnSomeDisplay(b: { x: number; y: number; width?: number }): boolean {
-  const width = b.width ?? 800;
-  return screen.getAllDisplays().some(({ workArea: wa }) =>
-    b.x + width - 100 > wa.x &&
-    b.x + 100 < wa.x + wa.width &&
-    b.y >= wa.y - 10 &&
-    b.y + 30 < wa.y + wa.height
-  );
-}
-
-// 투명도·탭 목록처럼 앱 상태를 바꾸는 IPC는 앱 셸(메인 창)에서 온 것만 받는다.
-// 웹뷰 안의 일반 웹페이지도 같은 preload를 쓰므로 발신자를 확인해야 한다.
-function isFromShell(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
-  return !!mainWindow && event.sender === mainWindow.webContents;
-}
-
-// 디바운스된 창 상태 저장 (resize/move 이벤트 폭주 방지)
+// 디바운스된 창 상태 저장 (resize/move/tab 이벤트 폭주 방지)
 let saveStateTimer: ReturnType<typeof setTimeout> | null = null;
 function debouncedSaveWindowState() {
   if (saveStateTimer) clearTimeout(saveStateTimer);
@@ -122,6 +108,14 @@ function debouncedSaveWindowState() {
   }, 300);
 }
 
+// 마우스 4/5번 버튼 중복 발생 방지 브로드캐스트
+function sendMouseNav(button: number) {
+  const now = Date.now();
+  if (now - lastMouseNavTime < 100) return;
+  lastMouseNavTime = now;
+  mainWindow?.webContents.send('mouse-nav', button);
+}
+
 function createWindow() {
   const preloadPath = path.join(__dirname, 'preload.js');
   console.log('Creating window...');
@@ -129,14 +123,22 @@ function createWindow() {
 
   // 이전 위치와 크기 복구
   const savedState = loadWindowState();
+  const initialWidth = savedState?.width ?? 800;
+  isUnderThreshold = initialWidth < THRESHOLD_WIDTH;
+
+  if (!defaultUserAgent) {
+    defaultUserAgent = session.defaultSession.getUserAgent();
+  }
+  session.defaultSession.setUserAgent(isUnderThreshold ? MOBILE_UA : defaultUserAgent);
 
   mainWindow = new BrowserWindow({
     x: savedState?.x ?? undefined,
     y: savedState?.y ?? undefined,
-    width: savedState?.width ?? 800,
+    width: initialWidth,
     height: savedState?.height ?? 600,
     minWidth: 320,
     minHeight: 200,
+    autoHideMenuBar: true,
     backgroundColor: '#ffffff',
     webPreferences: {
       preload: preloadPath,
@@ -146,6 +148,11 @@ function createWindow() {
     }
   });
 
+  mainWindow.setMenuBarVisibility(false);
+
+  // 최초 1회 크기 및 투명도 체크 수행 (index.html 로드 전 선적용)
+  handleResize();
+
   console.log('Window instance created. Loading Google...');
 
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
@@ -153,14 +160,20 @@ function createWindow() {
   // 마우스 백(뒤로)/포워드(앞으로) 버튼 등 앱 커맨드 이벤트 리스너 추가
   mainWindow.on('app-command', (e, cmd) => {
     if (cmd === 'browser-backward') {
-      mainWindow?.webContents.send('mouse-nav', 3);
+      e.preventDefault();
+      sendMouseNav(3);
     } else if (cmd === 'browser-forward') {
-      mainWindow?.webContents.send('mouse-nav', 4);
+      e.preventDefault();
+      sendMouseNav(4);
     }
   });
 
   // 창이 닫히기 직전에 크기와 위치를 기록
   mainWindow.on('close', () => {
+    if (saveStateTimer) {
+      clearTimeout(saveStateTimer);
+      saveStateTimer = null;
+    }
     saveWindowState();
   });
 
@@ -168,9 +181,6 @@ function createWindow() {
     mainWindow = null;
   });
 
-  // 최초 1회 크기 체크 수행
-  handleResize();
-  
   // 창 크기 변경 시 투명도 조건 감지 및 창 상태 저장 리스너
   mainWindow.on('resize', () => {
     handleResize();
@@ -192,7 +202,14 @@ function handleResize() {
   const currentWidth = bounds.width;
   const under = currentWidth < THRESHOLD_WIDTH;
 
-  isUnderThreshold = under;
+  if (isUnderThreshold !== under) {
+    isUnderThreshold = under;
+    if (defaultUserAgent) {
+      session.defaultSession.setUserAgent(under ? MOBILE_UA : defaultUserAgent);
+    }
+  } else {
+    isUnderThreshold = under;
+  }
 
   // 일시 숨김 상태가 아닐 때만 OS 투명도 실시간 제어
   if (!isTempHidden) {
@@ -203,11 +220,12 @@ function handleResize() {
     }
   }
 
-  // 렌더러 프로세스로 실시간 크기 상태 브로드캐스트 전송
+  // 렌더러 프로세스로 실시간 크기 상태 브로드캐스트 전송 (리사이즈 시에는 투명도 OSD 미표시)
   mainWindow.webContents.send('status-update', {
     currentWidth,
     isUnderThreshold,
-    opacity: savedOpacity
+    opacity: savedOpacity,
+    showOsd: false
   });
 }
 
@@ -222,7 +240,7 @@ function adjustOpacityMain(direction: 'increase' | 'decrease') {
 
   if (newOpacity !== savedOpacity) {
     savedOpacity = newOpacity;
-    
+
     // 현재 투명도 임계점(600px 미만) 조건에 맞으면 창 투명도 즉시 업데이트
     if (mainWindow && isUnderThreshold && !isTempHidden) {
       mainWindow.setOpacity(savedOpacity);
@@ -234,10 +252,11 @@ function adjustOpacityMain(direction: 'increase' | 'decrease') {
       mainWindow.webContents.send('status-update', {
         currentWidth: bounds.width,
         isUnderThreshold,
-        opacity: savedOpacity
+        opacity: savedOpacity,
+        showOsd: true
       });
     }
-    
+
     // 설정 파일에 즉시 영구 저장
     saveWindowState();
   }
@@ -262,10 +281,9 @@ function toggleTemporaryHide() {
 }
 
 // IPC 통신 정의
-ipcMain.on('change-opacity', (event, newOpacity: unknown) => {
-  if (!isFromShell(event) || typeof newOpacity !== 'number' || !Number.isFinite(newOpacity)) return;
-  savedOpacity = clampOpacity(newOpacity);
-  
+ipcMain.on('change-opacity', (_event, newOpacity: number) => {
+  savedOpacity = Math.min(1.0, Math.max(0.1, parseFloat(newOpacity.toFixed(2))));
+
   if (mainWindow && isUnderThreshold && !isTempHidden) {
     mainWindow.setOpacity(savedOpacity);
   }
@@ -276,34 +294,50 @@ ipcMain.on('change-opacity', (event, newOpacity: unknown) => {
     mainWindow.webContents.send('status-update', {
       currentWidth: bounds.width,
       isUnderThreshold,
-      opacity: savedOpacity
+      opacity: savedOpacity,
+      showOsd: true
     });
   }
+
+  debouncedSaveWindowState();
 });
 
-ipcMain.handle('get-initial-status', (event) => {
-  if (!isFromShell(event)) return null;
+ipcMain.handle('get-initial-status', () => {
   const defaultUrls = ['https://www.google.com?hl=ko'];
-  const width = mainWindow ? mainWindow.getBounds().width : 800;
+  // <webview preload="...">는 반드시 file:// 프로토콜 URL이어야 동작함
+  const preloadUrl = pathToFileURL(path.join(__dirname, 'preload.js')).href;
+  const desktopUA = defaultUserAgent || session.defaultSession.getUserAgent();
+
+  if (!mainWindow) {
+    return {
+      currentWidth: 800,
+      isUnderThreshold: false,
+      opacity: savedOpacity,
+      urls: savedTabs.length > 0 ? savedTabs : defaultUrls,
+      activeTabIndex: activeTabIndex,
+      preloadPath: preloadUrl,
+      defaultUserAgent: desktopUA
+    };
+  }
+  const bounds = mainWindow.getBounds();
   return {
-    currentWidth: width,
-    isUnderThreshold: width < THRESHOLD_WIDTH,
-    // 슬라이더에는 사용자가 정한 투명도를 보여 준다 (숨김 중 0.01이나 600px 이상 1.0이 아님)
-    opacity: savedOpacity,
+    currentWidth: bounds.width,
+    isUnderThreshold: bounds.width < THRESHOLD_WIDTH,
+    opacity: isTempHidden ? preHideOpacity : savedOpacity,
     urls: savedTabs.length > 0 ? savedTabs : defaultUrls,
-    activeTabIndex: activeTabIndex
+    activeTabIndex: activeTabIndex,
+    preloadPath: preloadUrl,
+    defaultUserAgent: desktopUA
   };
 });
 
-ipcMain.on('update-tabs', (event, data: { urls?: unknown; activeIndex?: unknown }) => {
-  if (!isFromShell(event) || !data) return;
-  if (Array.isArray(data.urls)) {
-    savedTabs = data.urls.filter(isAllowedTabUrl);
+ipcMain.on('update-tabs', (_event, data: { urls: string[], activeIndex: number }) => {
+  if (data.urls && Array.isArray(data.urls)) {
+    savedTabs = data.urls;
   }
   if (typeof data.activeIndex === 'number') {
     activeTabIndex = data.activeIndex;
   }
-  // 종료 이벤트 없이 꺼져도(강제 종료 등) 탭 목록이 남도록 저장
   debouncedSaveWindowState();
 });
 
@@ -311,25 +345,42 @@ ipcMain.on('toggle-temp-hide', () => {
   toggleTemporaryHide();
 });
 
-ipcMain.on('mouse-nav-event', (event, button: number) => {
-  if (mainWindow) {
-    mainWindow.webContents.send('mouse-nav', button);
-  }
+ipcMain.on('mouse-nav-event', (_event, button: number) => {
+  sendMouseNav(button);
 });
 
 app.whenReady().then(() => {
   // 광고 차단기 활성화 (모든 웹뷰 세션에 적용)
   activateAdBlocker();
 
+  // 창 너비(<600px 여부)에 맞춰 User-Agent 및 Client Hints(Sec-CH-UA-Mobile) 헤더를 실시간 동기화
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    if (details.url.startsWith('http')) {
+      for (const key of Object.keys(details.requestHeaders)) {
+        const lower = key.toLowerCase();
+        if (lower === 'user-agent' || lower.startsWith('sec-ch-ua')) {
+          delete details.requestHeaders[key];
+        }
+      }
+      if (isUnderThreshold) {
+        details.requestHeaders['User-Agent'] = MOBILE_UA;
+        details.requestHeaders['Sec-CH-UA-Mobile'] = '?1';
+        details.requestHeaders['Sec-CH-UA-Platform'] = '"iOS"';
+      } else if (defaultUserAgent) {
+        details.requestHeaders['User-Agent'] = defaultUserAgent;
+        details.requestHeaders['Sec-CH-UA-Mobile'] = '?0';
+        details.requestHeaders['Sec-CH-UA-Platform'] = '"Windows"';
+      }
+    }
+    callback({ requestHeaders: details.requestHeaders });
+  });
+
   createWindow();
 
   // 안전 보조 장치: Ctrl+Shift+H를 통해 전역에서도 창의 숨김/보이기를 강제 토글할 수 있게 보완
-  const registered = globalShortcut.register('CommandOrControl+Shift+H', () => {
+  globalShortcut.register('CommandOrControl+Shift+H', () => {
     toggleTemporaryHide();
   });
-  if (!registered) {
-    console.warn('Ctrl+Shift+H 전역 단축키 등록 실패 (다른 프로그램이 사용 중일 수 있음)');
-  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -349,23 +400,13 @@ app.on('window-all-closed', () => {
   }
 });
 
-app.on('web-contents-created', (event, contents) => {
-  // 웹뷰가 붙기 전에 보안 설정을 강제한다.
-  // 셸 화면에 스크립트가 주입되더라도 nodeintegration 웹뷰나 임의 preload로 번지지 못하게 막는다.
-  contents.on('will-attach-webview', (attachEvent, webPreferences, params) => {
-    delete (webPreferences as { preloadURL?: string }).preloadURL;
-    webPreferences.preload = path.join(__dirname, 'preload.js');
-    webPreferences.nodeIntegration = false;
-    webPreferences.nodeIntegrationInSubFrames = false;
-    webPreferences.contextIsolation = true;
-    if (!isAllowedTabUrl(params.src)) {
-      attachEvent.preventDefault();
-    }
-  });
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() === 'webview') {
+    contents.setUserAgent(isUnderThreshold ? MOBILE_UA : (defaultUserAgent || contents.getUserAgent()));
+  }
 
   contents.setWindowOpenHandler((details) => {
-    // 새 창 요청은 http/https 주소만 새 탭으로 연다 (file:// 등 로컬 경로 차단)
-    if (mainWindow && isAllowedTabUrl(details.url)) {
+    if (mainWindow && details.url && details.url !== 'about:blank') {
       mainWindow.webContents.send('open-link-in-new-tab', details.url);
     }
     return { action: 'deny' };
@@ -373,80 +414,97 @@ app.on('web-contents-created', (event, contents) => {
 
   // 모든 웹뷰 및 메인 창의 키보드 입력을 크로미움 기본 동작 실행 전에 가로채서 탭 단축키 매핑
   contents.on('before-input-event', (inputEvent, input) => {
-    if (input.type === 'keyDown') {
-      const isCtrl = input.control || input.meta;
-      if (isCtrl) {
-        const key = input.key.toLowerCase();
+    if (input.type !== 'keyDown') return;
 
-        // 1. Ctrl + W (탭 닫기)
-        if (key === 'w') {
-          inputEvent.preventDefault();
-          if (mainWindow) {
-            mainWindow.webContents.send('tab-shortcut-renderer', { action: 'close-current' });
-          }
-          return;
-        }
+    // F5: 현재 활성 탭 새로고침 (메인 창 전체가 리로드되는 것 방지)
+    if (input.key === 'F5') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'reload-tab' });
+      return;
+    }
 
-        // 2. Ctrl + Tab / Ctrl + Shift + Tab (탭 전환)
-        if (input.key === 'Tab') {
-          inputEvent.preventDefault();
-          if (mainWindow) {
-            mainWindow.webContents.send('tab-shortcut-renderer', { action: 'switch-tab-nav', shift: input.shift });
-          }
-          return;
-        }
+    const isCtrl = input.control || input.meta;
+    if (!isCtrl) return;
 
-        // 3. Ctrl + = 또는 Ctrl + + (줌 인)
-        if (key === '=' || key === '+') {
-          inputEvent.preventDefault();
-          const currentZoom = contents.getZoomLevel();
-          if (currentZoom < 9) {
-            contents.setZoomLevel(currentZoom + 1);
-          }
-          return;
-        }
+    const key = input.key.toLowerCase();
+    const code = input.code;
 
-        // 4. Ctrl + - (줌 아웃)
-        if (key === '-') {
-          inputEvent.preventDefault();
-          const currentZoom = contents.getZoomLevel();
-          if (currentZoom > -5) {
-            contents.setZoomLevel(currentZoom - 1);
-          }
-          return;
-        }
+    // 1. Ctrl + W (탭 닫기 - 한글 입력 상태에서도 동작하도록 code 병행 체크)
+    if (key === 'w' || code === 'KeyW') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'close-current' });
+      return;
+    }
 
-        // 5. Ctrl + 0 (줌 리셋)
-        if (key === '0') {
-          inputEvent.preventDefault();
-          contents.setZoomLevel(0);
-          return;
-        }
+    // 2. Ctrl + T (새 탭 열기)
+    if (key === 't' || code === 'KeyT') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'new-tab' });
+      return;
+    }
 
-        // 6. Ctrl + 1 ~ 9 (특정 인덱스 전환)
-        if (input.key >= '1' && input.key <= '9') {
-          inputEvent.preventDefault();
-          const targetIdx = parseInt(input.key) - 1;
-          if (mainWindow) {
-            mainWindow.webContents.send('tab-shortcut-renderer', { action: 'switch-tab-index', index: targetIdx });
-          }
-          return;
-        }
+    // 3. Ctrl + R (현재 탭 새로고침)
+    if (key === 'r' || code === 'KeyR') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'reload-tab' });
+      return;
+    }
 
-        // 7. Ctrl + Shift + , 또는 < (투명도 감소)
-        if (input.shift && (input.key === ',' || input.key === '<')) {
-          inputEvent.preventDefault();
-          adjustOpacityMain('decrease');
-          return;
-        }
+    // 4. Ctrl + L (주소창 포커스)
+    if (key === 'l' || code === 'KeyL') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'focus-address' });
+      return;
+    }
 
-        // 8. Ctrl + Shift + . 또는 > (투명도 증가)
-        if (input.shift && (input.key === '.' || input.key === '>')) {
-          inputEvent.preventDefault();
-          adjustOpacityMain('increase');
-          return;
-        }
-      }
+    // 5. Ctrl + Tab / Ctrl + Shift + Tab (탭 전환)
+    if (input.key === 'Tab' || code === 'Tab') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'switch-tab-nav', shift: input.shift });
+      return;
+    }
+
+    // 6. Ctrl + = 또는 Ctrl + + (활성 웹뷰 줌 인 - 상단 툴바가 확대되는 버그 방지)
+    if (key === '=' || key === '+' || code === 'Equal' || code === 'NumpadAdd') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'zoom-in' });
+      return;
+    }
+
+    // 7. Ctrl + - (활성 웹뷰 줌 아웃)
+    if (key === '-' || code === 'Minus' || code === 'NumpadSubtract') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'zoom-out' });
+      return;
+    }
+
+    // 8. Ctrl + 0 (활성 웹뷰 줌 리셋)
+    if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
+      inputEvent.preventDefault();
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'zoom-reset' });
+      return;
+    }
+
+    // 9. Ctrl + 1 ~ 9 (특정 인덱스 전환)
+    if ((input.key >= '1' && input.key <= '9') || /^Digit[1-9]$/.test(code)) {
+      inputEvent.preventDefault();
+      const digit = /^Digit[1-9]$/.test(code) ? parseInt(code.replace('Digit', ''), 10) : parseInt(input.key, 10);
+      mainWindow?.webContents.send('tab-shortcut-renderer', { action: 'switch-tab-index', index: digit - 1 });
+      return;
+    }
+
+    // 10. Ctrl + Shift + , 또는 < (투명도 감소)
+    if (input.shift && (input.key === ',' || input.key === '<' || code === 'Comma')) {
+      inputEvent.preventDefault();
+      adjustOpacityMain('decrease');
+      return;
+    }
+
+    // 11. Ctrl + Shift + . 또는 > (투명도 증가)
+    if (input.shift && (input.key === '.' || input.key === '>' || code === 'Period')) {
+      inputEvent.preventDefault();
+      adjustOpacityMain('increase');
+      return;
     }
   });
 });

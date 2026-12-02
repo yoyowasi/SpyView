@@ -41,6 +41,11 @@ html, body {
   width: 100%;
 }
 
+browser-toolbar {
+  display: block;
+  flex-shrink: 0;
+}
+
 /* ==========================================================================
    1. Tab Bar Styles (최상단 멀티 탭 영역)
    ========================================================================== */
@@ -188,6 +193,12 @@ html, body {
 
 .nav-btn:active {
   transform: scale(0.92);
+}
+
+.nav-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+  pointer-events: none;
 }
 
 .nav-btn svg {

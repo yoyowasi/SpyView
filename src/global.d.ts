@@ -2,15 +2,27 @@ interface StatusData {
   currentWidth: number;
   isUnderThreshold: boolean;
   opacity: number;
+  showOsd?: boolean;
 }
 
 interface InitialStatus extends StatusData {
   urls: string[];
   activeTabIndex: number;
+  preloadPath: string;
+  defaultUserAgent: string;
 }
 
 interface TabShortcutData {
-  action: 'close-current' | 'switch-tab-nav' | 'switch-tab-index';
+  action:
+    | 'close-current'
+    | 'switch-tab-nav'
+    | 'switch-tab-index'
+    | 'new-tab'
+    | 'reload-tab'
+    | 'focus-address'
+    | 'zoom-in'
+    | 'zoom-out'
+    | 'zoom-reset';
   shift?: boolean;
   index?: number;
 }

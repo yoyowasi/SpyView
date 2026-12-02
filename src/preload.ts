@@ -1,26 +1,20 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
-// 이 preload는 앱 셸(index.html, file://)과 모든 탭의 웹페이지에 함께 로드된다.
-// 우클릭 숨김·마우스 4/5번 버튼은 어디서나 동작해야 하지만,
-// 앱 상태를 바꾸는 electronAPI는 셸에만 노출한다 (메인 프로세스도 발신자를 다시 확인함).
-const isShell = location.protocol === 'file:';
+// 캡처 단계에서 마우스 이벤트를 가로채 웹페이지 자체 스크립트에 의해 무시되지 않도록 처리
+window.addEventListener('contextmenu', (event: MouseEvent) => {
+  event.preventDefault();
+  ipcRenderer.send('toggle-temp-hide');
+}, true);
 
-window.addEventListener('DOMContentLoaded', () => {
-  // 1. 마우스 단축키 감지 (우클릭)
-  window.addEventListener('contextmenu', (event: MouseEvent) => {
+window.addEventListener('mouseup', (event: MouseEvent) => {
+  if (event.button === 3 || event.button === 4) {
     event.preventDefault();
-    ipcRenderer.send('toggle-temp-hide');
-  });
+    ipcRenderer.send('mouse-nav-event', event.button);
+  }
+}, true);
 
-  // 2. 마우스 4/5번(뒤로/앞으로) 버튼 감지 및 메인 전달
-  window.addEventListener('mouseup', (event: MouseEvent) => {
-    if (event.button === 3 || event.button === 4) {
-      ipcRenderer.send('mouse-nav-event', event.button);
-    }
-  });
-});
-
-if (isShell) {
+// 메인 셸(file://) 컨텍스트에서만 제어 브릿지 API 노출 (외부 웹사이트 노출 차단)
+if (window.location.protocol === 'file:') {
   contextBridge.exposeInMainWorld('electronAPI', {
     changeOpacity: (val: number) => ipcRenderer.send('change-opacity', val),
     onStatusUpdate: (callback: any) => {
