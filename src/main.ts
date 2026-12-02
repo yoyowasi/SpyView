@@ -221,13 +221,11 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
 
-  // 셸 화면이 (다시) 로드되면 현재 테마를 알려 주고 밝기 측정을 시작한다
+  // 셸 화면이 (다시) 로드되면 현재 테마를 알려 준다
   mainWindow.webContents.on('did-finish-load', () => {
     sendToolbarTheme();
-    updateThemeSampling();
   });
-  mainWindow.on('minimize', updateThemeSampling);
-  mainWindow.on('restore', updateThemeSampling);
+
   // 마우스 백(뒤로)/포워드(앞으로) 버튼 등 앱 커맨드 이벤트 리스너 추가
   mainWindow.on('app-command', (e, cmd) => {
     if (cmd === 'browser-backward') {
@@ -250,7 +248,6 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
-    updateThemeSampling();
   });
 
   // 창 크기 변경 시 투명도 조건 감지 및 창 상태 저장 리스너
@@ -300,13 +297,13 @@ function handleResize() {
     showOsd: false
   });
 
-  updateThemeSampling();
+  resetThemeIfOpaque();
 }
 
 // ===== 상단바 라이트/다크 자동 전환 =====
-// 투명 모드(600px 미만)에서는 상단바 뒤로 다른 창이 비친다. 창 위치의 화면을 주기적으로 작게 캡처해
-// 상단바 영역의 밝기를 재고, 뒤 화면이 어두우면 다크, 밝으면 라이트로 바꾼다.
-const THEME_SAMPLE_INTERVAL_MS = 1500;
+// 투명 모드(600px 미만)에서는 상단바 뒤로 다른 창이 비친다. 숨긴 창을 다시 보이게 할 때(우클릭·Ctrl+Shift+H)
+// 한 번만 창 위치의 화면을 작게 캡처해 상단바 영역의 밝기를 재고, 뒤가 어두우면 다크, 밝으면 라이트로 바꾼다.
+// 주기적으로 캡처하면 캡처할 때마다 화면이 멈칫해서 이 방식으로 바꿨다 (2026-12-02 사용자 요청).
 const TOOLBAR_SAMPLE_HEIGHT = 85;     // 탭바 + 주소창 높이 (DIP)
 const CAPTURE_SCALE = 0.25;           // 화면을 1/4 크기로 캡처해 부담을 줄인다
 const DARK_BELOW = 0.4;               // 뒤 화면 밝기(0~1)가 이보다 낮으면 다크
@@ -315,7 +312,6 @@ const LIGHT_ABOVE = 0.55;             // 이보다 높으면 라이트 (사이 �
 // 그래서 측정값을 그대로 뒤 화면 밝기로 쓴다.
 
 let isDarkToolbar = false;
-let themeTimer: ReturnType<typeof setInterval> | null = null;
 let themeSampleRunning = false;
 
 function sendToolbarTheme() {
@@ -328,28 +324,16 @@ function setToolbarTheme(dark: boolean) {
   sendToolbarTheme();
 }
 
-// 투명 모드이고 창이 보이는 동안만 측정한다. 불투명하면 뒤가 안 비치므로 라이트로 되돌린다.
-function updateThemeSampling() {
-  const shouldSample =
-    !!mainWindow && isUnderThreshold && !isTempHidden && !mainWindow.isMinimized() && savedOpacity < 0.9;
-
-  if (shouldSample && !themeTimer) {
-    themeTimer = setInterval(() => { void sampleAndApplyTheme(); }, THEME_SAMPLE_INTERVAL_MS);
-    void sampleAndApplyTheme();
-  } else if (!shouldSample && themeTimer) {
-    clearInterval(themeTimer);
-    themeTimer = null;
-  }
-
-  // 불투명 모드(600px 이상)나 투명도 90% 이상이면 뒤가 거의 안 비치므로 라이트.
-  // 숨김·최소화 중에는 마지막 테마를 유지한다.
+// 불투명 모드(600px 이상)나 투명도 90% 이상이면 뒤가 거의 안 비치므로 라이트로 되돌린다.
+function resetThemeIfOpaque() {
   if (mainWindow && (!isUnderThreshold || savedOpacity >= 0.9)) {
     setToolbarTheme(false);
   }
 }
 
+// 다시 보이게 할 때 한 번 잰다. 투명 모드가 아니면 재지 않는다.
 async function sampleAndApplyTheme() {
-  if (themeSampleRunning || !mainWindow) return;
+  if (themeSampleRunning || !mainWindow || !isUnderThreshold || savedOpacity >= 0.9) return;
   themeSampleRunning = true;
   try {
     const startedAt = Date.now();
@@ -441,7 +425,7 @@ function adjustOpacityMain(direction: 'increase' | 'decrease') {
 
     // 설정 파일에 즉시 영구 저장
     saveWindowState();
-    updateThemeSampling();
+    resetThemeIfOpaque();
   }
 }
 
@@ -460,9 +444,9 @@ function toggleTemporaryHide() {
     mainWindow.setOpacity(restoreOpacity);
     isTempHidden = false;
     console.log('Window restored to opacity:', restoreOpacity);
+    // 숨겨 둔 사이 뒤 화면이 바뀌었을 수 있으니 보이게 할 때 한 번 잰다
+    void sampleAndApplyTheme();
   }
-
-  updateThemeSampling();
 }
 
 // 이미 떠 있는 창을 앞으로 가져온다.
@@ -485,7 +469,7 @@ app.on('second-instance', () => {
 ipcMain.on('change-opacity', (event, newOpacity: unknown) => {
   if (!isFromShell(event) || typeof newOpacity !== 'number' || !Number.isFinite(newOpacity)) return;
   savedOpacity = clampOpacity(newOpacity);
-  updateThemeSampling();
+  resetThemeIfOpaque();
 
   if (mainWindow && isUnderThreshold && !isTempHidden) {
     mainWindow.setOpacity(savedOpacity);
