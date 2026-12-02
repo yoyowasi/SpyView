@@ -127,3 +127,9 @@ SpyView/
     └── win-unpacked/
         └── SpyView.exe        # 실행 파일
 ```
+
+---
+
+## 📄 라이선스
+
+[MIT](LICENSE)

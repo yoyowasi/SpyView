@@ -7,7 +7,6 @@ interface StatusData {
 interface InitialStatus extends StatusData {
   urls: string[];
   activeTabIndex: number;
-  preloadPath: string;
 }
 
 interface TabShortcutData {

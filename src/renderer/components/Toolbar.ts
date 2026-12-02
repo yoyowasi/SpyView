@@ -4,8 +4,17 @@ export interface Tab {
   url: string;
   active: boolean;
   loading?: boolean;
-  desktopUA?: string;
 }
+
+const DEFAULT_URL = 'https://www.google.com?hl=ko';
+const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1';
+// 웹뷰 기본 UA는 앱 셸과 같은 세션 UA이므로 셸의 UA를 데스크톱 UA로 쓴다
+const DESKTOP_UA = navigator.userAgent;
+// 마우스 뒤로/앞으로 버튼 한 번에 preload mouseup과 Windows app-command가 함께 와서
+// 두 칸씩 이동하는 것을 막기 위한 간격
+const MOUSE_NAV_DEDUPE_MS = 300;
+
+let tabSeq = 0;
 
 export class BrowserToolbar extends HTMLElement {
   private backBtn!: HTMLButtonElement;
@@ -21,12 +30,13 @@ export class BrowserToolbar extends HTMLElement {
   private tabsListContainer!: HTMLDivElement;
   private tabAddBtn!: HTMLButtonElement;
   private viewportContainer!: HTMLDivElement;
-  private preloadPath: string | null = null;
 
   private tabs: Tab[] = [];
   private activeTabId: string | null = null;
   private isMobileUA = false;
-  private osdTimeoutId: any = null;
+  private osdTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private lastOpacity: number | null = null;
+  private lastMouseNav = { button: -1, time: 0 };
 
   constructor() {
     super();
@@ -108,30 +118,15 @@ export class BrowserToolbar extends HTMLElement {
     });
 
     // 2. 뒤로/앞으로/새로고침 버튼 연결
-    this.backBtn.addEventListener('click', () => {
-      const activeWebview = this.getActiveWebview();
-      if (activeWebview && activeWebview.canGoBack()) {
-        activeWebview.goBack();
-      }
-    });
-
-    this.forwardBtn.addEventListener('click', () => {
-      const activeWebview = this.getActiveWebview();
-      if (activeWebview && activeWebview.canGoForward()) {
-        activeWebview.goForward();
-      }
-    });
-
+    this.backBtn.addEventListener('click', () => this.goBack());
+    this.forwardBtn.addEventListener('click', () => this.goForward());
     this.reloadBtn.addEventListener('click', () => {
-      const activeWebview = this.getActiveWebview();
-      if (activeWebview) {
-        activeWebview.reload();
-      }
+      this.withActiveWebview(wv => wv.reload());
     });
 
     // 3. 새 탭 추가 버튼 클릭
     this.tabAddBtn.addEventListener('click', () => {
-      this.createNewTab('https://www.google.com?hl=ko');
+      this.createNewTab(DEFAULT_URL);
     });
 
     // 4. 투명도 슬라이더 이벤트
@@ -147,20 +142,18 @@ export class BrowserToolbar extends HTMLElement {
     // 5. 메인 프로세스로부터의 실시간 상태 갱신 리스너 연결
     window.electronAPI.onStatusUpdate((status) => {
       this.updateStatusUI(status.currentWidth, status.isUnderThreshold, status.opacity);
-      this.showOpacityOSD(status.opacity);
+      // 창 크기만 바뀐 경우에는 OSD를 띄우지 않고, 투명도 값이 바뀐 경우에만 띄운다
+      if (this.lastOpacity !== null && this.lastOpacity !== status.opacity) {
+        this.showOpacityOSD(status.opacity);
+      }
+      this.lastOpacity = status.opacity;
       this.checkUserAgentTransition(status.isUnderThreshold);
     });
 
-    // 6. 마우스 4/5번(뒤로/앞으로) 네비게이션 감지 (웹뷰 내부용)
+    // 6. 마우스 4/5번(뒤로/앞으로) 네비게이션 감지
+    //    셸·웹뷰의 mouseup은 preload가, Windows app-command는 메인이 전달한다
     window.electronAPI.onMouseNav((button) => {
       this.handleMouseNavigation(button);
-    });
-
-    // 7. 셸 자체 영역에서의 마우스 4/5번 버튼 감지
-    window.addEventListener('mouseup', (e: MouseEvent) => {
-      if (e.button === 3 || e.button === 4) {
-        this.handleMouseNavigation(e.button);
-      }
     });
 
     // 8. 새 창 생성 차단 시 새 탭 생성 가로채기
@@ -181,17 +174,39 @@ export class BrowserToolbar extends HTMLElement {
   }
 
   private handleMouseNavigation(button: number) {
+    const now = Date.now();
+    if (button === this.lastMouseNav.button && now - this.lastMouseNav.time < MOUSE_NAV_DEDUPE_MS) {
+      return;
+    }
+    this.lastMouseNav = { button, time: now };
+
+    if (button === 3) {
+      this.goBack();
+    } else if (button === 4) {
+      this.goForward();
+    }
+  }
+
+  private goBack() {
+    this.withActiveWebview(wv => {
+      if (wv.canGoBack()) wv.goBack();
+    });
+  }
+
+  private goForward() {
+    this.withActiveWebview(wv => {
+      if (wv.canGoForward()) wv.goForward();
+    });
+  }
+
+  // 웹뷰 메서드는 dom-ready 전에 부르면 예외가 나므로 한곳에서 감싼다
+  private withActiveWebview(action: (wv: any) => void) {
     const activeWebview = this.getActiveWebview();
     if (!activeWebview) return;
-    
-    if (button === 3) {
-      if (activeWebview.canGoBack()) {
-        activeWebview.goBack();
-      }
-    } else if (button === 4) {
-      if (activeWebview.canGoForward()) {
-        activeWebview.goForward();
-      }
+    try {
+      action(activeWebview);
+    } catch (err) {
+      console.warn('Webview is not ready yet:', err);
     }
   }
 
@@ -201,40 +216,34 @@ export class BrowserToolbar extends HTMLElement {
   }
 
   private navigateActiveTab() {
-    const activeWebview = this.getActiveWebview();
-    if (!activeWebview) return;
-    
-    let url = this.addressInput.value.trim();
-    if (!url) return;
+    const input = this.addressInput.value.trim();
+    if (!input) return;
+    const url = BrowserToolbar.resolveAddressInput(input);
+    this.withActiveWebview(wv => wv.loadURL(url));
+  }
 
-    // URL 판별: 프로토콜이 있거나 도메인 형태(점 포함)이면 URL로 처리
-    const hasProtocol = /^https?:\/\//i.test(url);
-    const looksLikeUrl = url.includes('.') || url.startsWith('localhost') || url.startsWith('127.0.0.1');
-    const isUrl = hasProtocol || looksLikeUrl;
-
-    if (isUrl) {
-      if (!/^https?:\/\//i.test(url)) {
-        url = 'https://' + url;
-      }
-    } else {
-      // 주소 형식이 아닐 경우 구글 검색으로 리다이렉트
-      url = `https://www.google.com/search?q=${encodeURIComponent(url)}`;
-    }
-
-    activeWebview.loadURL(url);
+  /**
+   * 주소창 입력을 이동할 URL로 바꾼다.
+   * - http(s):// 로 시작하면 그대로
+   * - localhost / 127.0.0.1 은 http://
+   * - 공백 없는 도메인 형태(naver.com, 192.168.0.1)는 https://
+   * - 그 외(공백 포함 문장, "1.5" 같은 숫자)는 구글 검색
+   */
+  static resolveAddressInput(input: string): string {
+    if (/^https?:\/\//i.test(input)) return input;
+    if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(input)) return 'http://' + input;
+    if (!/\s/.test(input) && /^[^\s/]+\.[^\s/.]{2,}/.test(input)) return 'https://' + input;
+    return `https://www.google.com/search?q=${encodeURIComponent(input)}`;
   }
 
   /**
    * 새 탭 생성 및 하단 웹뷰 동적 맵핑
    */
   private createNewTab(url: string, activate = true) {
-    const tabId = 'tab-' + Math.random().toString(36).substr(2, 9);
-    
+    const tabId = `tab-${Date.now().toString(36)}-${tabSeq++}`;
+
     // URL에 google.com이 포함되어 있으면 기본 타이틀을 'Google'로 미리 설정
-    let defaultTitle = '새 탭';
-    if (url.includes('google.com')) {
-      defaultTitle = 'Google';
-    }
+    const defaultTitle = url.includes('google.com') ? 'Google' : '새 탭';
 
     const newTab: Tab = {
       id: tabId,
@@ -255,26 +264,23 @@ export class BrowserToolbar extends HTMLElement {
     webview.setAttribute('id', `webview-${tabId}`);
     webview.setAttribute('src', url);
     webview.setAttribute('allowpopups', '');
-    if (this.preloadPath) {
-      webview.setAttribute('preload', this.preloadPath);
+    // preload는 메인 프로세스의 will-attach-webview에서 강제로 지정한다.
+    // 첫 로딩부터 현재 창 너비에 맞는 UA로 열리도록 속성으로 지정
+    if (this.isMobileUA) {
+      webview.setAttribute('useragent', MOBILE_UA);
     }
-    
-    // 모바일 전환용 UA 주입
-    const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1';
-    
-    // 웹뷰 내부 DOM 로딩 완료 시 기본 데스크톱 User-Agent 수집
+
+    // UA 전환 시점에 아직 준비 전이던 웹뷰는 준비되는 즉시 맞는 UA로 다시 연다
     webview.addEventListener('dom-ready', () => {
       try {
-        const currentUA = webview.getUserAgent();
-        const tab = this.tabs.find(t => t.id === tabId);
-        if (tab && !tab.desktopUA) {
-          tab.desktopUA = currentUA;
-          // 현재 모바일 임계점 상태에 맞춰 UA 최종 설정
-          if (this.isMobileUA) {
-            webview.setUserAgent(MOBILE_UA);
-          }
+        const isMobileNow = webview.getUserAgent() === MOBILE_UA;
+        if (isMobileNow !== this.isMobileUA) {
+          webview.setUserAgent(this.isMobileUA ? MOBILE_UA : DESKTOP_UA);
+          webview.reload();
         }
-      } catch (err) {}
+      } catch (err) {
+        console.warn('Failed to sync user agent:', err);
+      }
     });
 
     if (activate) {
@@ -328,27 +334,13 @@ export class BrowserToolbar extends HTMLElement {
     const onTitleChange = (e: any) => {
       const tab = this.tabs.find(t => t.id === tabId);
       if (tab) {
-        tab.title = e.title || '구글';
+        tab.title = e.title || tab.url;
         this.renderTabsList();
-        this.syncTabsToMain();
       }
     };
 
-    // 3. 새 창 열기(target="_blank") 차단 후 현재 웹뷰 또는 새 탭으로 열기 대응 (new-window 및 window-open 모두 바인딩)
-    const handleNewWindow = (e: any) => {
-      e.preventDefault();
-      if (e.url) {
-        this.createNewTab(e.url);
-      }
-    };
-
-    const handleWindowOpen = (e: any) => {
-      e.preventDefault();
-      const targetUrl = e.url || (e.detail && e.detail.url);
-      if (targetUrl) {
-        this.createNewTab(targetUrl);
-      }
-    };
+    // 3. 새 창 열기(target="_blank")는 메인 프로세스의 setWindowOpenHandler가 가로채
+    //    open-link-in-new-tab 으로 전달한다 (webview의 new-window 이벤트는 Electron에서 제거됨)
 
     // 4. 로딩 스피너 제어용 이벤트
     webview.addEventListener('did-start-loading', () => {
@@ -367,8 +359,6 @@ export class BrowserToolbar extends HTMLElement {
       }
     });
 
-    webview.addEventListener('new-window', handleNewWindow);
-    webview.addEventListener('window-open', handleWindowOpen);
     webview.addEventListener('did-navigate', onNavigate);
     webview.addEventListener('did-navigate-in-page', onNavigate);
     webview.addEventListener('page-title-updated', onTitleChange);
@@ -383,11 +373,21 @@ export class BrowserToolbar extends HTMLElement {
       tabEl.setAttribute('data-id', tab.id);
       tabEl.setAttribute('draggable', 'true');
 
-      tabEl.innerHTML = `
-        ${tab.loading ? '<span class="tab-spinner"></span>' : ''}
-        <span class="tab-title" title="${tab.title}">${tab.title}</span>
-        <span class="tab-close-btn" data-close-id="${tab.id}">×</span>
-      `;
+      // 탭 제목은 웹페이지가 정하는 값이므로 innerHTML이 아닌 textContent로 넣는다
+      // (제목에 HTML을 넣어 셸 화면에 스크립트를 주입하는 것을 막음)
+      if (tab.loading) {
+        const spinner = document.createElement('span');
+        spinner.className = 'tab-spinner';
+        tabEl.appendChild(spinner);
+      }
+      const titleEl = document.createElement('span');
+      titleEl.className = 'tab-title';
+      titleEl.title = tab.title;
+      titleEl.textContent = tab.title;
+      const closeBtn = document.createElement('span');
+      closeBtn.className = 'tab-close-btn';
+      closeBtn.textContent = '×';
+      tabEl.append(titleEl, closeBtn);
 
       // 드래그 앤 드롭 이벤트 바인딩
       tabEl.addEventListener('dragstart', (e) => {
@@ -437,7 +437,6 @@ export class BrowserToolbar extends HTMLElement {
       });
 
       // 탭 닫기 이벤트 바인딩
-      const closeBtn = tabEl.querySelector('.tab-close-btn') as HTMLSpanElement;
       closeBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.closeTab(tab.id);
@@ -469,7 +468,7 @@ export class BrowserToolbar extends HTMLElement {
     const allWebviews = this.viewportContainer.querySelectorAll('webview');
     let activeWv: any = null;
     allWebviews.forEach(wv => {
-      if (wv.getAttribute('id') === `webview-${tabId}`) {
+      if (wv.id === `webview-${tabId}`) {
         wv.classList.add('active-webview');
         activeWv = wv;
       } else {
@@ -516,7 +515,7 @@ export class BrowserToolbar extends HTMLElement {
     // 3. 탭 전환 처리
     if (this.tabs.length === 0) {
       // 모든 탭이 닫히면 새 구글 탭 자동 생성
-      this.createNewTab('https://www.google.com?hl=ko');
+      this.createNewTab(DEFAULT_URL);
     } else if (wasActive) {
       // 활성 탭이 닫혔다면, 인접한 탭으로 자동 포커스 이동
       const nextActiveIndex = Math.min(tabIndex, this.tabs.length - 1);
@@ -533,25 +532,23 @@ export class BrowserToolbar extends HTMLElement {
     try {
       const status = await window.electronAPI.getInitialStatus();
       this.updateStatusUI(status.currentWidth ?? 800, status.isUnderThreshold ?? false, status.opacity);
-      this.preloadPath = status.preloadPath ?? null;
-      
+      this.lastOpacity = status.opacity;
+      // 좁은 창으로 시작하면 첫 로딩부터 모바일 UA로 연다 (이전에는 첫 크기 변경 때까지 데스크톱 UA였음)
+      this.isMobileUA = status.isUnderThreshold ?? false;
+
       // 탭 복원 처리: 모든 탭을 비활성 상태로 먼저 생성한 뒤 마지막에 한 번만 활성화
-      const urls: string[] = status.urls || ['https://www.google.com?hl=ko'];
+      const urls: string[] = status.urls?.length ? status.urls : [DEFAULT_URL];
       const activeIdx: number = status.activeTabIndex ?? 0;
-      
-      if (urls.length > 0) {
-        urls.forEach((url) => {
-          this.createNewTab(url, false);
-        });
-        
-        // 최종 활성화 포커스 복원 (한 번만 전환)
-        const targetIndex = Math.min(activeIdx, this.tabs.length - 1);
-        const targetActiveTab = this.tabs[targetIndex];
-        if (targetActiveTab) {
-          this.switchTab(targetActiveTab.id);
-        }
-      } else {
-        this.createNewTab('https://www.google.com?hl=ko');
+
+      urls.forEach((url) => {
+        this.createNewTab(url, false);
+      });
+
+      // 최종 활성화 포커스 복원 (한 번만 전환)
+      const targetIndex = Math.min(Math.max(0, activeIdx), this.tabs.length - 1);
+      const targetActiveTab = this.tabs[targetIndex];
+      if (targetActiveTab) {
+        this.switchTab(targetActiveTab.id);
       }
 
       // 최초 구동 시 포커스가 붕 뜨지 않도록 강제 지연 포커싱 적용
@@ -565,7 +562,7 @@ export class BrowserToolbar extends HTMLElement {
       }, 300);
     } catch (err) {
       console.error('Failed to get initial status:', err);
-      this.createNewTab('https://www.google.com?hl=ko');
+      this.createNewTab(DEFAULT_URL);
     }
   }
 
@@ -627,28 +624,17 @@ export class BrowserToolbar extends HTMLElement {
     if (this.isMobileUA === isUnderThreshold) return;
     this.isMobileUA = isUnderThreshold;
 
-    const MOBILE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1';
-    
-    // 모든 웹뷰의 User-Agent를 교체하고 리로드
+    const targetUA = isUnderThreshold ? MOBILE_UA : DESKTOP_UA;
+
+    // 모든 웹뷰의 User-Agent를 교체하고 리로드 (리로드해야 새 UA 화면이 로드됨)
+    // 아직 준비 전인 웹뷰는 여기서 예외가 나며, dom-ready 핸들러가 맞는 UA로 다시 연다
     const allWebviews = this.viewportContainer.querySelectorAll('webview');
     allWebviews.forEach((wv: any) => {
       try {
-        const idAttr = wv.getAttribute('id') || '';
-        const tabId = idAttr.replace('webview-', '');
-        const tab = this.tabs.find(t => t.id === tabId);
-        
-        if (tab) {
-          const defaultUA = tab.desktopUA || wv.getUserAgent();
-          if (!tab.desktopUA) {
-            tab.desktopUA = defaultUA;
-          }
-          
-          const targetUA = isUnderThreshold ? MOBILE_UA : defaultUA;
-          wv.setUserAgent(targetUA);
-          wv.reload(); // 리로드를 수행해야 새 UA로 모바일 화면 로드됨
-        }
-      } catch (err) {
-        console.error('Failed to change user agent:', err);
+        wv.setUserAgent(targetUA);
+        wv.reload();
+      } catch {
+        // dom-ready 전: dom-ready 핸들러에서 처리
       }
     });
   }

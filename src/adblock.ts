@@ -94,7 +94,8 @@ const BLOCKED_DOMAINS: string[] = [
 
   // === Korean Ad Networks (국내 광고) ===
   'adfit.kakao.com',
-  't1.daumcdn.net',
+  // t1.daumcdn.net 은 다음·티스토리 일반 리소스도 쓰므로 도메인 전체가 아닌
+  // AdFit 스크립트 경로(/kas/)만 BLOCKED_URL_PATTERNS 에서 막는다
   'adc.naver.com',
   'adcreative.naver.com',
   'adsearch.naver.com',
@@ -116,10 +117,15 @@ const BLOCKED_URL_PATTERNS: RegExp[] = [
   /\.gif\?.*(?:ad|track)/i,
 ];
 
+// 특정 호스트에서만 경로로 막는 규칙
+const BLOCKED_HOST_PATHS: { host: string; path: RegExp }[] = [
+  { host: 't1.daumcdn.net', path: /^\/kas\// }, // 카카오 AdFit SDK
+];
+
 /**
  * 주어진 URL이 차단 대상인지 확인
  */
-function shouldBlock(url: string): boolean {
+function shouldBlock(url: string, checkPathPatterns = true): boolean {
   try {
     const parsed = new URL(url);
     const hostname = parsed.hostname;
@@ -131,10 +137,19 @@ function shouldBlock(url: string): boolean {
       }
     }
 
-    // 2. URL 패턴 매칭
-    for (const pattern of BLOCKED_URL_PATTERNS) {
-      if (pattern.test(parsed.pathname)) {
+    // 2. 호스트별 경로 매칭
+    for (const rule of BLOCKED_HOST_PATHS) {
+      if (hostname === rule.host && rule.path.test(parsed.pathname)) {
         return true;
+      }
+    }
+
+    // 3. URL 패턴 매칭
+    if (checkPathPatterns) {
+      for (const pattern of BLOCKED_URL_PATTERNS) {
+        if (pattern.test(parsed.pathname)) {
+          return true;
+        }
       }
     }
   } catch {
@@ -152,7 +167,10 @@ export function activateAdBlocker(): void {
   let blockedCount = 0;
 
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
-    if (shouldBlock(details.url)) {
+    // 페이지 이동(mainFrame)에는 경로 패턴을 적용하지 않는다.
+    // 적용하면 주소에 /ad/ 가 들어간 일반 페이지를 열 수 없다. 광고 도메인 팝업은 계속 막는다.
+    const isPageNavigation = details.resourceType === 'mainFrame';
+    if (shouldBlock(details.url, !isPageNavigation)) {
       blockedCount++;
       if (blockedCount % 50 === 0) {
         console.log(`[AdBlock] ${blockedCount}개 요청 차단됨`);

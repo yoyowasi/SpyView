@@ -23,12 +23,13 @@
     "files": [
       "dist/**/*",
       "package.json",
-      "README.md"
+      "README.md",
+      "LICENSE"
     ]
   },
   "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "author": "yoyowasi",
+  "license": "MIT",
   "devDependencies": {
     "@types/chrome": "^0.1.43",
     "@types/node": "^25.9.3",
