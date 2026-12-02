@@ -284,27 +284,37 @@ export class BrowserToolbar extends HTMLElement {
     const activeWebview = this.getActiveWebview();
     if (!activeWebview) return;
 
-    let url = this.addressInput.value.trim();
-    if (!url) return;
+    const input = this.addressInput.value.trim();
+    if (!input) return;
 
-    // URL 판별: 프로토콜이 있거나 공백 없는 도메인/로컬호스트 형태이면 URL로 처리
-    const hasProtocol = /^https?:\/\//i.test(url);
-    const looksLikeUrl =
-      !/\s/.test(url) &&
-      (url.includes('.') || /^localhost(?::\d+)?(\/|$)/i.test(url) || /^127\.0\.0\.1(?::\d+)?(\/|$)/.test(url));
-    const isUrl = hasProtocol || looksLikeUrl;
+    const url = BrowserToolbar.resolveAddressInput(input);
+    // 이동 실패(주소 없음·광고 차단 등)는 웹뷰가 오류 화면으로 보여 주므로 기록만 남긴다
+    activeWebview.loadURL(url).catch((err: unknown) => console.warn('Navigation failed:', url, err));
+  }
 
-    if (isUrl) {
-      if (!hasProtocol) {
-        const isLocal = /^localhost(?::\d+)?(\/|$)/i.test(url) || /^127\.0\.0\.1(?::\d+)?(\/|$)/.test(url);
-        url = (isLocal ? 'http://' : 'https://') + url;
-      }
-    } else {
-      // 주소 형식이 아닐 경우 구글 검색으로 리다이렉트
-      url = `https://www.google.com/search?q=${encodeURIComponent(url)}`;
+  /**
+   * 주소창 입력을 이동할 URL로 바꾼다.
+   * - http(s):// 로 시작하면 그대로
+   * - localhost / 127.0.0.1 / IPv4 주소(192.168.0.1)는 http:// (공유기·로컬 서버는 대개 https가 없음)
+   * - 공백 없는 도메인 형태(naver.com)는 https://
+   * - 그 외(공백 포함 문장, "3.14" 같은 숫자)는 구글 검색
+   */
+  static resolveAddressInput(input: string): string {
+    if (/^https?:\/\//i.test(input)) return input;
+    if (/\s/.test(input)) return BrowserToolbar.searchUrl(input);
+    if (/^(localhost|\[::1\])(:\d+)?([/?#]|$)/i.test(input)) return 'http://' + input;
+
+    const host = input.split(/[/:?#]/)[0];
+    if (/^[\d.]+$/.test(host)) {
+      // 숫자와 점만 있으면 점 3개짜리 IPv4일 때만 주소, 아니면 숫자 검색으로 본다
+      return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? 'http://' + input : BrowserToolbar.searchUrl(input);
     }
+    if (/^[^.]+(\.[^.]+)*\.[a-z][a-z0-9-]+$/i.test(host)) return 'https://' + input;
+    return BrowserToolbar.searchUrl(input);
+  }
 
-    activeWebview.loadURL(url);
+  private static searchUrl(query: string): string {
+    return `https://www.google.com/search?q=${encodeURIComponent(query)}`;
   }
 
   /**
@@ -743,7 +753,7 @@ export class BrowserToolbar extends HTMLElement {
     if (!isUnderThreshold && currentUrl) {
       const desktopUrl = toDesktopUrl(currentUrl);
       if (desktopUrl !== currentUrl) {
-        wv.loadURL(desktopUrl);
+        wv.loadURL(desktopUrl).catch((err: unknown) => console.warn('Navigation failed:', desktopUrl, err));
         return;
       }
     }

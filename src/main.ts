@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, globalShortcut, session } from 'electron';
+import { app, BrowserWindow, ipcMain, globalShortcut, session, screen, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import { pathToFileURL } from 'url';
@@ -47,6 +47,12 @@ function loadWindowState() {
       const state = JSON.parse(data);
       console.log('Loaded window state:', state);
 
+      // 모니터 구성이 바뀌어 저장 위치가 화면 밖이면 위치는 버리고 크기만 쓴다
+      if (typeof state.x === 'number' && typeof state.y === 'number' && !isOnSomeDisplay(state)) {
+        delete state.x;
+        delete state.y;
+      }
+
       if (typeof state.width === 'number' && typeof state.height === 'number') {
         lastNormalBounds = {
           x: typeof state.x === 'number' ? state.x : undefined,
@@ -56,12 +62,13 @@ function loadWindowState() {
         };
       }
 
-      // 저장된 탭 데이터 복원
-      if (state.urls && Array.isArray(state.urls) && state.urls.length > 0) {
-        savedTabs = state.urls;
-      }
-      if (typeof state.activeTabIndex === 'number') {
-        activeTabIndex = state.activeTabIndex;
+      // 저장된 탭 데이터 복원 (http/https 주소만, 활성 탭 번호도 함께 보정)
+      if (Array.isArray(state.urls)) {
+        const filtered = filterTabs(state.urls, typeof state.activeTabIndex === 'number' ? state.activeTabIndex : 0);
+        if (filtered.urls.length > 0) {
+          savedTabs = filtered.urls;
+          activeTabIndex = filtered.activeIndex;
+        }
       }
       // 저장된 투명도 복원
       if (typeof state.opacity === 'number') {
@@ -91,11 +98,52 @@ function saveWindowState() {
       opacity: savedOpacity
     };
 
-    fs.writeFileSync(stateFilePath, JSON.stringify(state), 'utf8');
+    // 임시 파일에 다 쓴 뒤 바꿔치기한다. 쓰는 도중 강제 종료돼도 기존 파일이 깨지지 않는다.
+    const tmpPath = stateFilePath + '.tmp';
+    fs.writeFileSync(tmpPath, JSON.stringify(state), 'utf8');
+    fs.renameSync(tmpPath, stateFilePath);
     console.log('Saved window state and tabs:', state);
   } catch (err) {
     console.error('Failed to save window state:', err);
   }
+}
+
+function clampOpacity(value: number): number {
+  return Math.min(1.0, Math.max(0.1, parseFloat(value.toFixed(2))));
+}
+
+function isAllowedTabUrl(url: unknown): url is string {
+  return typeof url === 'string' && /^https?:\/\//i.test(url);
+}
+
+// 허용되지 않는 주소를 빼면서 활성 탭 번호도 남은 목록 기준으로 다시 맞춘다.
+// 활성 탭이 빠지면 그 앞에 남은 탭(없으면 첫 탭)을 활성으로 한다.
+function filterTabs(urls: unknown[], activeIndex: number): { urls: string[]; activeIndex: number } {
+  const kept: string[] = [];
+  let newActive = 0;
+  urls.forEach((url, i) => {
+    if (!isAllowedTabUrl(url)) return;
+    if (i <= activeIndex) newActive = kept.length;
+    kept.push(url);
+  });
+  return { urls: kept, activeIndex: kept.length > 0 ? Math.min(newActive, kept.length - 1) : 0 };
+}
+
+// 창의 제목줄 일부라도 어느 모니터의 작업 영역 안에 있는지 확인
+function isOnSomeDisplay(b: { x: number; y: number; width?: number }): boolean {
+  const width = b.width ?? 800;
+  return screen.getAllDisplays().some(({ workArea: wa }) =>
+    b.x + width - 100 > wa.x &&
+    b.x + 100 < wa.x + wa.width &&
+    b.y >= wa.y - 10 &&
+    b.y + 30 < wa.y + wa.height
+  );
+}
+
+// 투명도·탭 목록처럼 앱 상태를 바꾸는 IPC는 앱 셸(메인 창)에서 온 것만 받는다.
+// 웹뷰 안의 일반 웹페이지도 같은 preload를 쓰므로 발신자를 확인해야 한다.
+function isFromShell(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+  return !!mainWindow && event.sender === mainWindow.webContents;
 }
 
 // 디바운스된 창 상태 저장 (resize/move/tab 이벤트 폭주 방지)
@@ -281,8 +329,9 @@ function toggleTemporaryHide() {
 }
 
 // IPC 통신 정의
-ipcMain.on('change-opacity', (_event, newOpacity: number) => {
-  savedOpacity = Math.min(1.0, Math.max(0.1, parseFloat(newOpacity.toFixed(2))));
+ipcMain.on('change-opacity', (event, newOpacity: unknown) => {
+  if (!isFromShell(event) || typeof newOpacity !== 'number' || !Number.isFinite(newOpacity)) return;
+  savedOpacity = clampOpacity(newOpacity);
 
   if (mainWindow && isUnderThreshold && !isTempHidden) {
     mainWindow.setOpacity(savedOpacity);
@@ -302,7 +351,8 @@ ipcMain.on('change-opacity', (_event, newOpacity: number) => {
   debouncedSaveWindowState();
 });
 
-ipcMain.handle('get-initial-status', () => {
+ipcMain.handle('get-initial-status', (event) => {
+  if (!isFromShell(event)) return null;
   const defaultUrls = ['https://www.google.com?hl=ko'];
   // <webview preload="...">는 반드시 file:// 프로토콜 URL이어야 동작함
   const preloadUrl = pathToFileURL(path.join(__dirname, 'preload.js')).href;
@@ -323,7 +373,8 @@ ipcMain.handle('get-initial-status', () => {
   return {
     currentWidth: bounds.width,
     isUnderThreshold: bounds.width < THRESHOLD_WIDTH,
-    opacity: isTempHidden ? preHideOpacity : savedOpacity,
+    // 슬라이더에는 사용자가 정한 투명도를 보여 준다 (숨김 중이어도 600px 이상의 1.0이 아님)
+    opacity: savedOpacity,
     urls: savedTabs.length > 0 ? savedTabs : defaultUrls,
     activeTabIndex: activeTabIndex,
     preloadPath: preloadUrl,
@@ -331,12 +382,12 @@ ipcMain.handle('get-initial-status', () => {
   };
 });
 
-ipcMain.on('update-tabs', (_event, data: { urls: string[], activeIndex: number }) => {
-  if (data.urls && Array.isArray(data.urls)) {
-    savedTabs = data.urls;
-  }
-  if (typeof data.activeIndex === 'number') {
-    activeTabIndex = data.activeIndex;
+ipcMain.on('update-tabs', (event, data: { urls?: unknown; activeIndex?: unknown }) => {
+  if (!isFromShell(event) || !data) return;
+  if (Array.isArray(data.urls)) {
+    const filtered = filterTabs(data.urls, typeof data.activeIndex === 'number' ? data.activeIndex : 0);
+    savedTabs = filtered.urls;
+    activeTabIndex = filtered.activeIndex;
   }
   debouncedSaveWindowState();
 });
@@ -378,9 +429,12 @@ app.whenReady().then(() => {
   createWindow();
 
   // 안전 보조 장치: Ctrl+Shift+H를 통해 전역에서도 창의 숨김/보이기를 강제 토글할 수 있게 보완
-  globalShortcut.register('CommandOrControl+Shift+H', () => {
+  const registered = globalShortcut.register('CommandOrControl+Shift+H', () => {
     toggleTemporaryHide();
   });
+  if (!registered) {
+    console.warn('Ctrl+Shift+H 전역 단축키 등록 실패 (다른 프로그램이 사용 중일 수 있음)');
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -405,8 +459,34 @@ app.on('web-contents-created', (_event, contents) => {
     contents.setUserAgent(isUnderThreshold ? MOBILE_UA : (defaultUserAgent || contents.getUserAgent()));
   }
 
+  // 웹뷰가 붙기 전에 보안 설정을 강제한다.
+  // 셸 화면에 스크립트가 주입되더라도 nodeintegration 웹뷰나 임의 preload로 번지지 못하게 막는다.
+  contents.on('will-attach-webview', (attachEvent, webPreferences, params) => {
+    delete (webPreferences as { preloadURL?: string }).preloadURL;
+    webPreferences.preload = path.join(__dirname, 'preload.js');
+    webPreferences.nodeIntegration = false;
+    webPreferences.nodeIntegrationInSubFrames = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.webSecurity = true;
+    webPreferences.allowRunningInsecureContent = false;
+    webPreferences.experimentalFeatures = false;
+    if (!isAllowedTabUrl(params.src)) {
+      attachEvent.preventDefault();
+    }
+  });
+
+  // 앱 셸은 index.html 밖으로 이동하지 못하게 하고(파일 끌어다 놓기 등),
+  // 웹뷰 탭은 http/https 주소로만 이동하게 한다.
+  // 보안 구조가 "file: 페이지 = 앱 셸"을 전제로 하므로 이 전제를 지킨다.
+  contents.on('will-navigate', (navEvent, url) => {
+    if (contents.getType() !== 'webview' || !isAllowedTabUrl(url)) {
+      navEvent.preventDefault();
+    }
+  });
+
+  // 새 창 요청은 http/https 주소만 새 탭으로 연다 (file:// 등 로컬 경로 차단)
   contents.setWindowOpenHandler((details) => {
-    if (mainWindow && details.url && details.url !== 'about:blank') {
+    if (mainWindow && isAllowedTabUrl(details.url)) {
       mainWindow.webContents.send('open-link-in-new-tab', details.url);
     }
     return { action: 'deny' };

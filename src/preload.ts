@@ -1,12 +1,16 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
 // 캡처 단계에서 마우스 이벤트를 가로채 웹페이지 자체 스크립트에 의해 무시되지 않도록 처리
+// 웹페이지가 스크립트로 만든 가짜 이벤트(isTrusted=false)는 무시한다.
+// 그렇지 않으면 아무 사이트나 창 숨김·뒤로가기를 일으킬 수 있다.
 window.addEventListener('contextmenu', (event: MouseEvent) => {
+  if (!event.isTrusted) return;
   event.preventDefault();
   ipcRenderer.send('toggle-temp-hide');
 }, true);
 
 window.addEventListener('mouseup', (event: MouseEvent) => {
+  if (!event.isTrusted) return;
   if (event.button === 3 || event.button === 4) {
     event.preventDefault();
     ipcRenderer.send('mouse-nav-event', event.button);
