@@ -17,6 +17,14 @@ process.on('unhandledRejection', (reason, promise) => {
 
 console.log('Main process started.');
 
+// 한 번에 하나만 실행한다. 두 개가 뜨면 같은 설정 파일을 서로 덮어쓰고 Ctrl+Shift+H도 충돌한다.
+// 이미 실행 중이면 이 프로세스는 창을 만들지 않고 바로 끝나고, 기존 창이 앞으로 온다(second-instance).
+const hasInstanceLock = app.requestSingleInstanceLock();
+if (!hasInstanceLock) {
+  console.log('SpyView is already running. Exiting this instance.');
+  app.quit();
+}
+
 let mainWindow: BrowserWindow | null = null;
 let savedOpacity: number = 0.5; // 기본 설정 불투명도 (50%)
 let isUnderThreshold: boolean = false;
@@ -337,6 +345,22 @@ function toggleTemporaryHide() {
   }
 }
 
+// 이미 떠 있는 창을 앞으로 가져온다.
+// 숨김(투명도 0.01) 상태는 사용자가 일부러 숨긴 것이므로 풀지 않는다 (2026-12-02 사용자 결정).
+function focusExistingWindow() {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+  console.log('Second instance launched: focused existing window (hidden kept:', isTempHidden, ')');
+}
+
+app.on('second-instance', () => {
+  focusExistingWindow();
+});
+
 // IPC 통신 정의
 ipcMain.on('change-opacity', (event, newOpacity: unknown) => {
   if (!isFromShell(event) || typeof newOpacity !== 'number' || !Number.isFinite(newOpacity)) return;
@@ -410,6 +434,9 @@ ipcMain.on('mouse-nav-event', (_event, button: number) => {
 });
 
 app.whenReady().then(() => {
+  // 두 번째 실행 프로세스는 종료 중이므로 창·광고 차단기·단축키를 만들지 않는다
+  if (!hasInstanceLock) return;
+
   // 광고 차단기 활성화 (모든 웹뷰 세션에 적용)
   activateAdBlocker();
 
