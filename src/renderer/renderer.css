@@ -472,3 +472,63 @@ webview.active-webview {
   background-color: rgba(79, 70, 229, 0.08);
   border-left: 2px solid var(--color-primary);
 }
+
+/* ===== 다크 테마: 창 뒤 화면이 어두우면 메인 프로세스가 html에 theme-dark 클래스를 붙인다 ===== */
+html.theme-dark {
+  --bg-primary: #1e293b;
+  --bg-secondary: #0f172a;
+  --bg-tertiary: #1e293b;
+  --bg-input: #1e293b;
+  --color-primary: #818cf8;
+  --text-main: #e2e8f0;
+  --text-muted: #94a3b8;
+  --border-glass: 1px solid rgba(255, 255, 255, 0.1);
+  --shadow-neon: 0 2px 10px rgba(129, 140, 248, 0.25);
+}
+
+/* 활성 탭은 --bg-secondary 그대로 두어 선택된 탭이 구분되게 한다 */
+html.theme-dark .tab-item:not(.active),
+html.theme-dark .tab-add-btn {
+  background-color: rgba(255, 255, 255, 0.04);
+}
+
+html.theme-dark .tab-item:not(.active):hover,
+html.theme-dark .nav-btn:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+html.theme-dark .tab-add-btn:hover {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+html.theme-dark .address-bar {
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+html.theme-dark .slider-range-input {
+  background: rgba(255, 255, 255, 0.15);
+}
+
+html.theme-dark .slider-range-input::-webkit-slider-thumb {
+  background: #0f172a;
+}
+
+html.theme-dark .status-badge.inactive {
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+html.theme-dark .tab-spinner {
+  border-color: rgba(255, 255, 255, 0.15);
+  border-top-color: var(--color-primary);
+}
+
+/* 라이트 ↔ 다크 전환을 부드럽게 */
+.tab-bar-container,
+.toolbar,
+.slider-group {
+  transition: background-color 0.3s ease, color 0.3s ease, border-color 0.3s ease;
+}
+
+.address-bar {
+  transition: background-color 0.3s ease, color 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;
+}

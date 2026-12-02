@@ -193,6 +193,11 @@ export class BrowserToolbar extends HTMLElement {
       this.checkUserAgentTransition(status.isUnderThreshold);
     });
 
+    // 창 뒤 화면 밝기에 따른 상단바 라이트/다크 전환 (판단은 메인 프로세스가 함)
+    window.electronAPI.onThemeUpdate(({ dark }) => {
+      document.documentElement.classList.toggle('theme-dark', dark);
+    });
+
     // 6. 마우스 4/5번(뒤로/앞으로) 네비게이션 감지 (메인에서 중복 제거된 단일 이벤트 수신)
     window.electronAPI.onMouseNav((button) => {
       this.handleMouseNavigation(button);

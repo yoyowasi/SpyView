@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, globalShortcut, session, screen, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, ipcMain, globalShortcut, session, screen, desktopCapturer, IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import { pathToFileURL } from 'url';
@@ -29,7 +29,6 @@ let mainWindow: BrowserWindow | null = null;
 let savedOpacity: number = 0.5; // 기본 설정 불투명도 (50%)
 let isUnderThreshold: boolean = false;
 let isTempHidden: boolean = false;
-let preHideOpacity: number = 0.5;
 let lastMouseNavTime: number = 0;
 let defaultUserAgent: string = '';
 const THRESHOLD_WIDTH = 600;
@@ -222,6 +221,13 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
 
+  // 셸 화면이 (다시) 로드되면 현재 테마를 알려 주고 밝기 측정을 시작한다
+  mainWindow.webContents.on('did-finish-load', () => {
+    sendToolbarTheme();
+    updateThemeSampling();
+  });
+  mainWindow.on('minimize', updateThemeSampling);
+  mainWindow.on('restore', updateThemeSampling);
   // 마우스 백(뒤로)/포워드(앞으로) 버튼 등 앱 커맨드 이벤트 리스너 추가
   mainWindow.on('app-command', (e, cmd) => {
     if (cmd === 'browser-backward') {
@@ -244,6 +250,7 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    updateThemeSampling();
   });
 
   // 창 크기 변경 시 투명도 조건 감지 및 창 상태 저장 리스너
@@ -292,6 +299,116 @@ function handleResize() {
     opacity: savedOpacity,
     showOsd: false
   });
+
+  updateThemeSampling();
+}
+
+// ===== 상단바 라이트/다크 자동 전환 =====
+// 투명 모드(600px 미만)에서는 상단바 뒤로 다른 창이 비친다. 창 위치의 화면을 주기적으로 작게 캡처해
+// 상단바 영역의 밝기를 재고, 뒤 화면이 어두우면 다크, 밝으면 라이트로 바꾼다.
+const THEME_SAMPLE_INTERVAL_MS = 1500;
+const TOOLBAR_SAMPLE_HEIGHT = 85;     // 탭바 + 주소창 높이 (DIP)
+const CAPTURE_SCALE = 0.25;           // 화면을 1/4 크기로 캡처해 부담을 줄인다
+const DARK_BELOW = 0.4;               // 뒤 화면 밝기(0~1)가 이보다 낮으면 다크
+const LIGHT_ABOVE = 0.55;             // 이보다 높으면 라이트 (사이 구간은 유지해 깜빡임 방지)
+// SpyView 창 자신은 캡처에 찍히지 않는다 (2026-12-02 실측: 투명도 20% 창 아래 검정/흰 배경이 0.000/1.000으로 측정됨).
+// 그래서 측정값을 그대로 뒤 화면 밝기로 쓴다.
+
+let isDarkToolbar = false;
+let themeTimer: ReturnType<typeof setInterval> | null = null;
+let themeSampleRunning = false;
+
+function sendToolbarTheme() {
+  mainWindow?.webContents.send('theme-update', { dark: isDarkToolbar });
+}
+
+function setToolbarTheme(dark: boolean) {
+  if (isDarkToolbar === dark) return;
+  isDarkToolbar = dark;
+  sendToolbarTheme();
+}
+
+// 투명 모드이고 창이 보이는 동안만 측정한다. 불투명하면 뒤가 안 비치므로 라이트로 되돌린다.
+function updateThemeSampling() {
+  const shouldSample =
+    !!mainWindow && isUnderThreshold && !isTempHidden && !mainWindow.isMinimized() && savedOpacity < 0.9;
+
+  if (shouldSample && !themeTimer) {
+    themeTimer = setInterval(() => { void sampleAndApplyTheme(); }, THEME_SAMPLE_INTERVAL_MS);
+    void sampleAndApplyTheme();
+  } else if (!shouldSample && themeTimer) {
+    clearInterval(themeTimer);
+    themeTimer = null;
+  }
+
+  // 불투명 모드(600px 이상)나 투명도 90% 이상이면 뒤가 거의 안 비치므로 라이트.
+  // 숨김·최소화 중에는 마지막 테마를 유지한다.
+  if (mainWindow && (!isUnderThreshold || savedOpacity >= 0.9)) {
+    setToolbarTheme(false);
+  }
+}
+
+async function sampleAndApplyTheme() {
+  if (themeSampleRunning || !mainWindow) return;
+  themeSampleRunning = true;
+  try {
+    const startedAt = Date.now();
+    const backdrop = await measureToolbarAreaLuminance();
+    if (backdrop === null || !mainWindow || isTempHidden || !isUnderThreshold) return;
+
+    // 측정값 확인용: SpyView.exe --theme-debug (process.env는 Vite 빌드에서 비워지므로 실행 옵션을 쓴다)
+    if (app.commandLine.hasSwitch('theme-debug')) {
+      console.log(`[theme] backdrop=${backdrop.toFixed(3)} dark=${isDarkToolbar} ${Date.now() - startedAt}ms`);
+    }
+
+    if (!isDarkToolbar && backdrop < DARK_BELOW) {
+      setToolbarTheme(true);
+    } else if (isDarkToolbar && backdrop > LIGHT_ABOVE) {
+      setToolbarTheme(false);
+    }
+  } catch (err) {
+    console.warn('Toolbar theme sampling failed:', err);
+  } finally {
+    themeSampleRunning = false;
+  }
+}
+
+// 창 내용 영역 맨 위(상단바) 부분의 평균 밝기(0~1). 캡처할 수 없으면 null.
+async function measureToolbarAreaLuminance(): Promise<number | null> {
+  if (!mainWindow) return null;
+  const area = mainWindow.getContentBounds();
+  const display = screen.getDisplayMatching(area);
+  const db = display.bounds;
+
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: { width: Math.round(db.width * CAPTURE_SCALE), height: Math.round(db.height * CAPTURE_SCALE) }
+  });
+  const source = sources.find(s => s.display_id === String(display.id)) ?? (sources.length === 1 ? sources[0] : undefined);
+  if (!source || source.thumbnail.isEmpty()) return null;
+
+  const { width, height } = source.thumbnail.getSize();
+  const sx = width / db.width;
+  const sy = height / db.height;
+  const x0 = Math.max(0, Math.floor((area.x - db.x) * sx));
+  const x1 = Math.min(width, Math.ceil((area.x + area.width - db.x) * sx));
+  const y0 = Math.max(0, Math.floor((area.y - db.y) * sy));
+  const y1 = Math.min(height, Math.ceil((area.y + TOOLBAR_SAMPLE_HEIGHT - db.y) * sy));
+  if (x1 <= x0 || y1 <= y0) return null;
+
+  // Windows의 toBitmap()은 BGRA 순서
+  const bitmap = source.thumbnail.toBitmap();
+  const [ri, gi, bi] = process.platform === 'win32' ? [2, 1, 0] : [0, 1, 2];
+  let sum = 0;
+  let count = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * width + x) * 4;
+      sum += (0.2126 * bitmap[i + ri] + 0.7152 * bitmap[i + gi] + 0.0722 * bitmap[i + bi]) / 255;
+      count++;
+    }
+  }
+  return count > 0 ? sum / count : null;
 }
 
 // 투명도 증감 제어 전역 헬퍼 함수
@@ -324,6 +441,7 @@ function adjustOpacityMain(direction: 'increase' | 'decrease') {
 
     // 설정 파일에 즉시 영구 저장
     saveWindowState();
+    updateThemeSampling();
   }
 }
 
@@ -332,17 +450,19 @@ function toggleTemporaryHide() {
   if (!mainWindow) return;
 
   if (!isTempHidden) {
-    // 숨기기: 현재 투명도 상태를 기억하고 0.01로 투명화 (사용자가 클릭 이벤트는 보존 가능하게 함)
-    preHideOpacity = isUnderThreshold ? savedOpacity : 1.0;
+    // 숨기기: 0.01로 투명화 (클릭은 계속 받아서 그 자리 우클릭으로 다시 풀 수 있음)
     mainWindow.setOpacity(0.01);
     isTempHidden = true;
     console.log('Window temporarily hidden (opacity set to 0.01)');
   } else {
-    // 다시 보이기: 기억된 이전 투명도로 복원
-    mainWindow.setOpacity(preHideOpacity);
+    // 다시 보이기: 숨긴 동안 창 폭이나 투명도가 바뀌었을 수 있으므로 지금 상태로 다시 계산한다
+    const restoreOpacity = isUnderThreshold ? savedOpacity : 1.0;
+    mainWindow.setOpacity(restoreOpacity);
     isTempHidden = false;
-    console.log('Window restored to opacity:', preHideOpacity);
+    console.log('Window restored to opacity:', restoreOpacity);
   }
+
+  updateThemeSampling();
 }
 
 // 이미 떠 있는 창을 앞으로 가져온다.
@@ -365,6 +485,7 @@ app.on('second-instance', () => {
 ipcMain.on('change-opacity', (event, newOpacity: unknown) => {
   if (!isFromShell(event) || typeof newOpacity !== 'number' || !Number.isFinite(newOpacity)) return;
   savedOpacity = clampOpacity(newOpacity);
+  updateThemeSampling();
 
   if (mainWindow && isUnderThreshold && !isTempHidden) {
     mainWindow.setOpacity(savedOpacity);

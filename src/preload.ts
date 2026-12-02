@@ -26,6 +26,10 @@ if (window.location.protocol === 'file:') {
       ipcRenderer.on('status-update', (_event, value) => callback(value));
     },
     getInitialStatus: () => ipcRenderer.invoke('get-initial-status'),
+    onThemeUpdate: (callback: any) => {
+      ipcRenderer.removeAllListeners('theme-update');
+      ipcRenderer.on('theme-update', (_event, value) => callback(value));
+    },
     toggleTempHide: () => ipcRenderer.send('toggle-temp-hide'),
     updateTabs: (data: { urls: string[], activeIndex: number }) => ipcRenderer.send('update-tabs', data),
     onMouseNav: (callback: any) => {

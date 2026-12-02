@@ -31,6 +31,7 @@ interface ElectronAPI {
   changeOpacity: (val: number) => void;
   onStatusUpdate: (callback: (status: StatusData) => void) => void;
   getInitialStatus: () => Promise<InitialStatus>;
+  onThemeUpdate: (callback: (theme: { dark: boolean }) => void) => void;
   toggleTempHide: () => void;
   updateTabs: (data: { urls: string[]; activeIndex: number }) => void;
   onMouseNav: (callback: (button: number) => void) => void;
