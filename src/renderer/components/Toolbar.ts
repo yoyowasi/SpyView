@@ -210,7 +210,11 @@ export class BrowserToolbar extends HTMLElement {
       } else if (data.action === 'new-tab') {
         this.createNewTab(DEFAULT_URL);
       } else if (data.action === 'reload-tab') {
-        this.getActiveWebview()?.reload();
+        try {
+          this.getActiveWebview()?.reload();
+        } catch {
+          // 웹뷰가 아직 준비 전(dom-ready 이전)이면 무시
+        }
       } else if (data.action === 'focus-address') {
         this.addressInput.focus();
         this.addressInput.select();
@@ -309,7 +313,8 @@ export class BrowserToolbar extends HTMLElement {
       // 숫자와 점만 있으면 점 3개짜리 IPv4일 때만 주소, 아니면 숫자 검색으로 본다
       return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ? 'http://' + input : BrowserToolbar.searchUrl(input);
     }
-    if (/^[^.]+(\.[^.]+)*\.[a-z][a-z0-9-]+$/i.test(host)) return 'https://' + input;
+    // 최상위 도메인은 글자로 시작하는 2자 이상 (도메인.한국 같은 한글 도메인 포함), 끝의 점 하나는 허용
+    if (/^[^.]+(\.[^.]+)*\.\p{L}[\p{L}\p{N}-]+\.?$/u.test(host)) return 'https://' + input;
     return BrowserToolbar.searchUrl(input);
   }
 

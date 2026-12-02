@@ -99,9 +99,18 @@ function saveWindowState() {
     };
 
     // 임시 파일에 다 쓴 뒤 바꿔치기한다. 쓰는 도중 강제 종료돼도 기존 파일이 깨지지 않는다.
+    const json = JSON.stringify(state);
     const tmpPath = stateFilePath + '.tmp';
-    fs.writeFileSync(tmpPath, JSON.stringify(state), 'utf8');
-    fs.renameSync(tmpPath, stateFilePath);
+    fs.writeFileSync(tmpPath, json, 'utf8');
+    try {
+      fs.renameSync(tmpPath, stateFilePath);
+    } catch (renameErr) {
+      // 백신·OneDrive 등이 대상 파일을 잡고 있으면 Windows에서 rename이 실패한다.
+      // 이번 저장분을 잃지 않도록 대상 파일에 직접 쓴다.
+      console.warn('State file rename failed, writing directly:', renameErr);
+      fs.writeFileSync(stateFilePath, json, 'utf8');
+      fs.rmSync(tmpPath, { force: true });
+    }
     console.log('Saved window state and tabs:', state);
   } catch (err) {
     console.error('Failed to save window state:', err);
